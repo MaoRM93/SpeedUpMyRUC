@@ -27,6 +27,9 @@
   let targetEl = null;
   let favOrigin = null;
 
+  let favoritesContent = null;
+  const favoritesResize = new ResizeObserver(reorderFavorites);
+
   function cssFor() {
     let out = "";
     for (const it of ALL) {
@@ -36,6 +39,7 @@
       }
       if (it.cssText) out += it.cssText + "\n";
     }
+    if (on("reorder")) out += "[data-ruc-favorite-shift] { translate: 0 attr(data-ruc-favorite-shift px); }";
     return out;
   }
 
@@ -180,59 +184,102 @@
     return null;
   }
 
-  // 取两者共同祖先下、仍不含对方文案的最大子块，避免只抓到一小段文字
-  function childUnder(anc, node, otherText) {
-    let current = node;
-    let best = null;
-    while (current && current.parentElement && current.parentElement !== anc) {
-      current = current.parentElement;
-      if (!(current.textContent || "").includes(otherText)) best = current;
-    }
-    return best || node;
+  function childUnder(ancestor, element) {
+    while (element.parentElement !== ancestor) element = element.parentElement;
+    return element;
   }
 
-  // 把「我的收藏 / 为您推荐」整块提到「通知公告 + 日程中心」之上
+  // Move the entire favorites panel ahead of the dashboard cards.
   function reorderFavorites() {
     if (!on("reorder") || !hostOk("reorder")) return;
-    // 已经就位时只做两次属性读取，保证 MutationObserver 高频回调也不卡
-    if (
-      favEl &&
-      targetEl &&
-      favEl.isConnected &&
-      targetEl.isConnected &&
-      favEl.nextElementSibling === targetEl
-    ) {
-      return;
+    if (favEl?.isConnected && targetEl?.isConnected &&
+        favEl.nextElementSibling === targetEl) return;
+
+    const root = document.querySelector(".mainPage .main-content") ||
+      document.querySelector(".sui-app-page") || document.body;
+    const labels = new Set(["我的收藏", "为您推荐", "收藏排序", "通知公告", "日程中心"]);
+    const matches = new Map();
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const label = dense(node.nodeValue).replace(/[>›＞]$/, "");
+      if (!labels.has(label) || matches.has(label)) continue;
+      const element = node.parentElement;
+      if (element?.getClientRects().length) matches.set(label, element);
+      if (matches.size === labels.size) break;
     }
 
-    const favLeaf = leafOf("为您推荐");
-    const noticeLeaf = leafOf("通知公告");
-    if (!favLeaf || !noticeLeaf) return;
-    const anc = lowestCommonAncestor(favLeaf, noticeLeaf);
-    if (!anc || anc === favLeaf || anc === noticeLeaf) return;
-    const fav = childUnder(anc, favLeaf, "通知公告");
-    const target = childUnder(anc, noticeLeaf, "为您推荐");
-    if (!fav || !target || fav === target) return;
-    if (fav.parentElement !== target.parentElement) return;
-    favEl = fav;
-    targetEl = target;
-    if (fav.nextElementSibling === target) return;
-    if (!favOrigin) {
-      favOrigin = { parent: fav.parentElement, next: fav.nextElementSibling };
+    const favorite = matches.get("我的收藏") || matches.get("为您推荐");
+    const notice = matches.get("通知公告");
+    if (!favorite || !notice) return;
+    const ancestor = lowestCommonAncestor(favorite, notice);
+    if (!ancestor || ancestor === favorite || ancestor === notice) return;
+    const panel = childUnder(ancestor, favorite);
+    const target = childUnder(ancestor, notice);
+    const companion = matches.get("收藏排序") || matches.get("为您推荐");
+    if (companion && !panel.contains(companion)) return;
+
+    const calendar = matches.get("日程中心");
+    const calendarBranch = calendar && ancestor.contains(calendar) && calendar !== ancestor
+      ? childUnder(ancestor, calendar)
+      : null;
+    if (calendarBranch === panel) return;
+    const firstCard = calendarBranch &&
+      (calendarBranch.compareDocumentPosition(target) & Node.DOCUMENT_POSITION_FOLLOWING)
+      ? calendarBranch : target;
+    // GridStack positions cards by grid coordinates, independently of DOM order.
+    if (panel.matches(".grid-stack-item") && firstCard.matches(".grid-stack-item")) {
+      const cells = [...ancestor.children].filter(el => el.matches(".grid-stack-item"));
+      const y = el => Number(el.getAttribute("gs-y") || 0);
+      const start = Math.min(y(target), calendarBranch ? y(calendarBranch) : y(target));
+      const end = y(panel);
+      const panelRect = panel.getBoundingClientRect();
+      const rows = Number(panel.getAttribute("gs-h"));
+      if (!rows || !panelRect.height) return;
+      const rowHeight = panelRect.height / rows;
+      const content = panel.querySelector(".mbox");
+      if (content !== favoritesContent) {
+        favoritesResize.disconnect();
+        favoritesContent = content;
+        if (content) favoritesResize.observe(content);
+      }
+      const contentBottom = content?.getBoundingClientRect().bottom ?? panelRect.bottom;
+      const occupiedHeight = Math.min(panelRect.height, contentBottom - panelRect.top + rowHeight);
+      const compactHeight = Math.max(rowHeight, occupiedHeight);
+      for (const cell of cells) {
+        const cellY = y(cell);
+        let offset = 0;
+        if (start < end) {
+          if (cell === panel) offset = (start - end) * rowHeight;
+          else if (cellY >= end) offset = compactHeight - panelRect.height;
+          else if (cellY >= start) offset = compactHeight;
+        }
+        if (offset) cell.dataset.rucFavoriteShift = String(offset);
+        else delete cell.dataset.rucFavoriteShift;
+      }
+      return;
     }
-    fav.parentElement.insertBefore(fav, target);
+    if (panel.nextElementSibling === firstCard) return;
+    if (favEl !== panel || favOrigin?.parent !== panel.parentElement) {
+      favOrigin = { parent: panel.parentElement, next: panel.nextElementSibling };
+    }
+    favEl = panel;
+    targetEl = firstCard;
+    ancestor.insertBefore(panel, firstCard);
     document.documentElement.dataset.rucFastMoved = "1";
   }
 
   function restoreFavorites() {
-    if (!favOrigin || !favEl || !favEl.isConnected) return;
-    const { parent, next } = favOrigin;
-    if (next && next.isConnected && parent.isConnected) {
-      parent.insertBefore(favEl, next);
-    } else if (parent.isConnected) {
-      parent.appendChild(favEl);
+    favoritesResize.disconnect();
+    favoritesContent = null;
+    document.querySelectorAll("[data-ruc-favorite-shift]").forEach(el => delete el.dataset.rucFavoriteShift);
+    if (favOrigin && favEl?.isConnected) {
+      const { parent, next } = favOrigin;
+      if (parent.isConnected && favEl.parentElement === parent) {
+        parent.insertBefore(favEl, next?.parentElement === parent ? next : null);
+      }
     }
-    favOrigin = null;
+    favOrigin = favEl = targetEl = null;
     delete document.documentElement.dataset.rucFastMoved;
   }
 
@@ -290,6 +337,7 @@
       reorderFavorites();
       schedule();
     }).observe(document.body, {
+      attributeFilter: ["gs-y", "gs-h"],
       childList: true,
       subtree: true
     });
@@ -303,7 +351,7 @@
 
     chrome.storage.local.get({ items: {} }).then(({ items }) => {
       for (const k of KEYS) if (items[k] === false) flags[k] = false;
-      document.documentElement.dataset.rucFast = "120.0.0.120";
+      document.documentElement.dataset.rucFast = "103.0.0.104";
       applyCSS();
       if (document.body) {
         start();
